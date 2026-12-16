@@ -1,6 +1,32 @@
 <?php
 session_start();
 
+// Control de acceso: por defecto solo permite localhost (127.0.0.1 / ::1)
+$remoteAddr = $_SERVER['REMOTE_ADDR'] ?? '';
+$isLocalhost = in_array($remoteAddr, ['127.0.0.1', '::1'], true);
+$allowRemote = getenv('PHP_SHELL_ALLOW_REMOTE') === '1';
+$requiredToken = getenv('PHP_SHELL_TOKEN') ?: '';
+
+if (!$isLocalhost) {
+    if (!$allowRemote || $requiredToken === '') {
+        http_response_code(403);
+        header('Content-Type: text/plain; charset=UTF-8');
+        exit('403 Forbidden: Php_Shell solo está habilitado en localhost (127.0.0.1 / ::1).');
+    }
+    $providedToken = $_SERVER['HTTP_X_SHELL_TOKEN'] ?? ($_POST['auth_token'] ?? ($_SESSION['shell_auth_token'] ?? ''));
+    if (!hash_equals($requiredToken, (string) $providedToken)) {
+        http_response_code(403);
+        header('Content-Type: text/plain; charset=UTF-8');
+        exit('403 Forbidden: Token de autenticación inválido.');
+    }
+    $_SESSION['shell_auth_token'] = $requiredToken;
+}
+
+// Protección CSRF
+if (empty($_SESSION['csrf_token'])) {
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+}
+
 // Configura el directorio inicial si no existe
 if (!isset($_SESSION['current_dir'])) {
     $_SESSION['current_dir'] = getcwd();
@@ -12,6 +38,13 @@ if (!isset($_SESSION['history'])) {
 }
 
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
+    $csrfPost = $_POST['csrf_token'] ?? '';
+    if (!hash_equals($_SESSION['csrf_token'], (string) $csrfPost)) {
+        http_response_code(403);
+        header('Content-Type: text/plain; charset=UTF-8');
+        exit('403 Forbidden: Token CSRF inválido.');
+    }
+
     $command = $_POST["command"] ?? '';
 
     if (!empty($command)) {
@@ -19,13 +52,16 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
             $_SESSION['history'] = '';
             $output = "Historial de comandos borrado.";
         } elseif (strpos($command, 'cd ') === 0) {
-            $newDir = substr($command, 3);
-            $targetDir = $_SESSION['current_dir'] . DIRECTORY_SEPARATOR . $newDir;
-            if (is_dir($targetDir) && chdir($targetDir)) {
-                $_SESSION['current_dir'] = realpath($targetDir);
+            $newDir = trim(substr($command, 3));
+            $targetDir = str_starts_with($newDir, DIRECTORY_SEPARATOR)
+                ? $newDir
+                : $_SESSION['current_dir'] . DIRECTORY_SEPARATOR . $newDir;
+            $realTarget = realpath($targetDir);
+            if ($realTarget !== false && is_dir($realTarget) && chdir($realTarget)) {
+                $_SESSION['current_dir'] = $realTarget;
                 $output = "";
             } else {
-                $output = "Error: No se pudo cambiar al directorio " . htmlspecialchars($newDir);
+                $output = "Error: No se pudo cambiar al directorio " . htmlspecialchars($newDir, ENT_QUOTES, 'UTF-8');
             }
         } else {
             chdir($_SESSION['current_dir']);
@@ -33,8 +69,8 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
         }
 
         if (trim($command) !== 'clear') {
-            $currentDir = htmlspecialchars($_SESSION['current_dir']);
-            $_SESSION['history'] .= "<div class='mb-3'><span class='badge bg-secondary font-monospace'>$currentDir $</span> <code class='text-primary fw-bold'>" . htmlspecialchars($command) . "</code><pre class='mt-2 p-3 bg-body-tertiary border rounded shadow-sm text-body'><code>" . htmlspecialchars($output) . "</code></pre></div>";
+            $currentDir = htmlspecialchars($_SESSION['current_dir'], ENT_QUOTES, 'UTF-8');
+            $_SESSION['history'] .= "<div class='mb-3'><span class='badge bg-secondary font-monospace'>$currentDir $</span> <code class='text-primary fw-bold'>" . htmlspecialchars($command, ENT_QUOTES, 'UTF-8') . "</code><pre class='mt-2 p-3 bg-body-tertiary border rounded shadow-sm text-body'><code>" . htmlspecialchars((string) $output, ENT_QUOTES, 'UTF-8') . "</code></pre></div>";
         }
     }
 }
@@ -116,6 +152,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                         </div>
 
                         <form method="post" id="shell-form" class="mt-4">
+                            <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                             <div class="input-group shadow-sm border rounded-pill overflow-hidden bg-body-tertiary">
                                 <span class="input-group-text bg-transparent border-0 px-4 font-monospace d-none d-md-block text-muted" style="font-size: 0.85rem;">
                                     <?php echo htmlspecialchars(basename($_SESSION['current_dir'])); ?> $
